@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @title ProposalVoting
+/// @author Generated
+/// @notice A decentralized proposal creation and voting system with time-limited voting.
+/// @dev Fully compatible with Foundry + OpenZeppelin v5. Uses custom errors for gas efficiency.
+contract ProposalVoting is Ownable {
+    /* --------------------------------------------------------------------
+     * Errors
+     * ------------------------------------------------------------------*/
+    /// @notice Thrown when attempting to access a non-existent proposal.
+    /// @param proposalId The invalid proposal ID.
+    error ProposalNotFound(uint256 proposalId);
+
+    /// @notice Thrown when a user attempts to vote more than once on a proposal.
+    /// @param proposalId The proposal ID.
+    /// @param voter The duplicate voter.
+    error AlreadyVoted(uint256 proposalId, address voter);
+
+    /// @notice Thrown when voting has already ended for a proposal.
+    /// @param proposalId The proposal ID.
+    error VotingEnded(uint256 proposalId);
+
+    /* --------------------------------------------------------------------
+     * Events
+     * ------------------------------------------------------------------*/
+    /// @notice Emitted when a proposal is created.
+    /// @param proposalId The ID of the newly created proposal.
+    /// @param description The description of the proposal.
+    /// @param deadline Timestamp when voting ends.
+    event ProposalCreated(uint256 indexed proposalId, string description, uint256 deadline);
+
+    /// @notice Emitted when a vote is cast.
+    /// @param proposalId The proposal ID.
+    /// @param voter The vote caster.
+    /// @param support True for YES vote, false for NO vote.
+    event VoteCast(uint256 indexed proposalId, address indexed voter, bool support);
+
+    /* --------------------------------------------------------------------
+     * Data Structures
+     * ------------------------------------------------------------------*/
+    struct Proposal {
+        string description;
+        uint256 yesVotes;
+        uint256 noVotes;
+        uint256 deadline;
+        bool executed;
+    }
+
+    /* --------------------------------------------------------------------
+     * Storage
+     * ------------------------------------------------------------------*/
+    mapping(uint256 => Proposal) private _proposals;
+    mapping(uint256 => mapping(address => bool)) private _hasVoted;
+
+    uint256 private _proposalCount;
+
+    /* --------------------------------------------------------------------
+     * Constructor
+     * ------------------------------------------------------------------*/
+    /// @notice Initializes the contract.
+    /// @dev Ownable(msg.sender) required for OZ v5 initialization (even if not used for restrictions).
+    constructor() Ownable(msg.sender) {
+        // No parameters allowed. Default initialization only.
+    }
+
+    /* --------------------------------------------------------------------
+     * Internal Helpers
+     * ------------------------------------------------------------------*/
+    /// @dev Ensures the proposal exists.
+    function _requireProposal(uint256 proposalId) internal view {
+        if (proposalId == 0 || proposalId > _proposalCount) {
+            revert ProposalNotFound(proposalId);
+        }
+    }
+
+    /* --------------------------------------------------------------------
+     * Public Functions
+     * ------------------------------------------------------------------*/
+
+    /// @notice Create a new proposal.
+    /// @param description Description of the proposal.
+    /// @param votingPeriod Duration (in seconds) for which voting is allowed.
+    /// @return proposalId The ID of the created proposal.
+    function createProposal(string calldata description, uint256 votingPeriod)
+        external
+        returns (uint256 proposalId)
+    {
+        proposalId = ++_proposalCount;
+
+        _proposals[proposalId] = Proposal({
+            description: description,
+            yesVotes: 0,
+            noVotes: 0,
+            deadline: block.timestamp + votingPeriod,
+            executed: false
+        });
+
+        emit ProposalCreated(proposalId, description, _proposals[proposalId].deadline);
+    }
+
+    /// @notice Cast a vote on a proposal.
+    /// @param proposalId The proposal ID.
+    /// @param support True for YES, false for NO.
+    function vote(uint256 proposalId, bool support) external {
+        _requireProposal(proposalId);
+
+        Proposal storage p = _proposals[proposalId];
+
+        if (block.timestamp > p.deadline) revert VotingEnded(proposalId);
+        if (_hasVoted[proposalId][msg.sender]) revert AlreadyVoted(proposalId, msg.sender);
+
+        _hasVoted[proposalId][msg.sender] = true;
+
+        if (support) {
+            p.yesVotes += 1;
+        } else {
+            p.noVotes += 1;
+        }
+
+        emit VoteCast(proposalId, msg.sender, support);
+    }
+
+    /// @notice Retrieve full proposal details.
+    /// @param proposalId The proposal ID.
+    /// @return description Proposal description.
+    /// @return yesVotes Number of YES votes.
+    /// @return noVotes Number of NO votes.
+    /// @return deadline Voting deadline.
+    /// @return executed Execution status.
+    function getProposal(uint256 proposalId)
+        external
+        view
+        returns (
+            string memory description,
+            uint256 yesVotes,
+            uint256 noVotes,
+            uint256 deadline,
+            bool executed
+        )
+    {
+        _requireProposal(proposalId);
+        Proposal storage p = _proposals[proposalId];
+
+        return (p.description, p.yesVotes, p.noVotes, p.deadline, p.executed);
+    }
+
+    /// @notice Check if voting has ended for a proposal.
+    /// @param proposalId The proposal ID.
+    /// @return ended True if voting is finished.
+    function votingEnded(uint256 proposalId) external view returns (bool ended) {
+        _requireProposal(proposalId);
+        return block.timestamp > _proposals[proposalId].deadline;
+    }
+
+    /// @notice Get total YES and NO vote counts for a proposal.
+    /// @param proposalId The proposal ID.
+    /// @return yesVotes Total YES votes.
+    /// @return noVotes Total NO votes.
+    function getVoteCount(uint256 proposalId)
+        external
+        view
+        returns (uint256 yesVotes, uint256 noVotes)
+    {
+        _requireProposal(proposalId);
+        Proposal storage p = _proposals[proposalId];
+        return (p.yesVotes, p.noVotes);
+    }
+}

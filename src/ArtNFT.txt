@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/**
+ * @title ArtNFT
+ * @author ChatGPT
+ * @notice ERC721 NFT contract for a digital art collection with per-token URIs.
+ * @dev Uses OpenZeppelin v5.0.0 with named imports and no unnecessary overrides.
+ */
+
+import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import {ERC721URIStorage} from "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+contract ArtNFT is ERC721, ERC721URIStorage, Ownable {
+    /// @notice Counter for token IDs.
+    uint256 private _tokenIdCounter;
+
+    /// @notice Emitted when a new NFT is minted.
+    /// @param to Receiver address
+    /// @param tokenId The minted NFT token ID
+    /// @param uri Metadata URI assigned to the NFT
+    event ArtMinted(address indexed to, uint256 indexed tokenId, string uri);
+
+    /**
+     * @notice Constructor initializes ERC721 + Ownable.
+     * @dev Must have zero parameters.
+     */
+    constructor()
+        ERC721("Digital Art Collection", "ART")
+        Ownable(msg.sender)
+    {}
+
+    /**
+     * @notice Mint a new NFT safely to an address.
+     * @dev Only the owner can mint.
+     * @param to Recipient address
+     * @param uri Metadata URI of the NFT
+     */
+    function safeMint(address to, string memory uri) external onlyOwner {
+        uint256 tokenId = _tokenIdCounter;
+        _tokenIdCounter++;
+
+        _safeMint(to, tokenId);
+        _setTokenURI(tokenId, uri);
+
+        emit ArtMinted(to, tokenId, uri);
+    }
+
+    /**
+     * @notice Update metadata URI of an existing token.
+     * @dev Only the owner can update; token must exist.
+     * @param tokenId Token ID to update
+     * @param uri New metadata URI
+     */
+    function setTokenURI(uint256 tokenId, string memory uri) external onlyOwner {
+        require(_ownerOf(tokenId) != address(0), "Token does not exist");
+        _setTokenURI(tokenId, uri);
+    }
+
+    // ------------------------------------------------------------------------
+    // REQUIRED OVERRIDES FOR ERC721URIStorage (OZ v5)
+    // ------------------------------------------------------------------------
+
+    /// @inheritdoc ERC721URIStorage
+    function tokenURI(uint256 tokenId)
+        public
+        view
+        override(ERC721, ERC721URIStorage)
+        returns (string memory)
+    {
+        return super.tokenURI(tokenId);
+    }
+
+    /// @inheritdoc ERC721
+    function supportsInterface(bytes4 interfaceId)
+        public
+        view
+        override(ERC721, ERC721URIStorage)
+        returns (bool)
+    {
+        return super.supportsInterface(interfaceId);
+    }
+}

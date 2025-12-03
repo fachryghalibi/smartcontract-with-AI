@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/**
+ * @title RewardToken
+ * @author ChatGPT
+ * @notice ERC20 reward token with owner-controlled minting and user burn functionality.
+ * @dev Uses OpenZeppelin v5.0.0 with explicit named imports.
+ */
+
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC20Burnable} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+contract RewardToken is ERC20, ERC20Burnable, Ownable {
+    /// @notice Thrown when a non-owner attempts a restricted action.
+    error NotOwner();
+
+    /// @notice Emitted when new tokens are minted.
+    /// @param to Receiver address
+    /// @param amount Amount minted
+    event TokensMinted(address indexed to, uint256 amount);
+
+    /**
+     * @notice Deploys the Reward Token with fixed initial supply minted to deployer.
+     * @dev Constructor must have ZERO parameters. Uses Ownable(msg.sender) for OZ v5.
+     */
+    constructor()
+        ERC20("Reward Token", "RWD")
+        Ownable(msg.sender)
+    {
+        uint256 initialSupply = 1_000_000 * 10 ** decimals();
+        _mint(msg.sender, initialSupply);
+        emit TokensMinted(msg.sender, initialSupply);
+    }
+
+    /**
+     * @notice Mint new tokens to a specified address. Only owner can call.
+     * @param to The address receiving the minted tokens.
+     * @param amount The number of tokens to mint.
+     */
+    function mint(address to, uint256 amount) external onlyOwner {
+        _mint(to, amount);
+        emit TokensMinted(to, amount);
+    }
+}

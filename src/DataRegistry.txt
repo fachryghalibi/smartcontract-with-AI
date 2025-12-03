@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @title DataRegistry
+/// @author Generated
+/// @notice Simple on-chain registry for storing string key → string value pairs.
+///         Only the owner can write (set / delete). Anyone can read.
+/// @dev Designed for Foundry + OpenZeppelin v5 compatibility. Constructor initializes Ownable(msg.sender).
+contract DataRegistry is Ownable {
+    /* --------------------------------------------------------------------
+     * Events
+     * ------------------------------------------------------------------*/
+    /// @notice Emitted when a value is set (new or updated).
+    /// @param key The key that was set.
+    /// @param value The new value stored for `key`.
+    /// @param setter The address that performed the set.
+    event ValueSet(string indexed key, string value, address indexed setter);
+
+    /// @notice Emitted when a value is deleted.
+    /// @param key The key that was deleted.
+    /// @param deleter The address that performed the deletion.
+    event ValueDeleted(string indexed key, address indexed deleter);
+
+    /* --------------------------------------------------------------------
+     * Errors
+     * ------------------------------------------------------------------*/
+    /// @notice Revert when a requested key does not exist.
+    /// @param key The missing key.
+    error KeyNotFound(string key);
+
+    /// @notice Revert when an address that is not the owner attempts a restricted action.
+    /// @param caller The address that attempted the action.
+    error Unauthorized(address caller);
+
+    /* --------------------------------------------------------------------
+     * Storage
+     * ------------------------------------------------------------------*/
+    /// @dev Mapping from key => value
+    mapping(string => string) private _data;
+
+    /// @dev Mapping to track existence of keys
+    mapping(string => bool) private _exists;
+
+    /* --------------------------------------------------------------------
+     * Modifiers
+     * ------------------------------------------------------------------*/
+    /// @dev Custom owner check to use our `Unauthorized` error (instead of OZ's revert message).
+    modifier onlyOwnerCustom() {
+        if (msg.sender != owner()) revert Unauthorized(msg.sender);
+        _;
+    }
+
+    /* --------------------------------------------------------------------
+     * Constructor
+     * ------------------------------------------------------------------*/
+    /// @notice Initializes the contract and sets the deployer as owner.
+    /// @dev Must call Ownable(msg.sender) per OpenZeppelin v5 initialization requirement.
+    constructor() Ownable(msg.sender) {
+        // intentionally empty -- all hardcoded initialization rules satisfied
+    }
+
+    /* --------------------------------------------------------------------
+     * External / Public API
+     * ------------------------------------------------------------------*/
+
+    /// @notice Store or update a value for a key. Owner-only.
+    /// @dev Emits ValueSet event.
+    /// @param key The key to set (string).
+    /// @param value The value to store.
+    function setValue(string calldata key, string calldata value) external onlyOwnerCustom {
+        // store or update
+        _data[key] = value;
+        _exists[key] = true;
+
+        emit ValueSet(key, value, msg.sender);
+    }
+
+    /// @notice Retrieve the value for a key.
+    /// @dev Reverts with KeyNotFound if the key does not exist.
+    /// @param key The key to query.
+    /// @return value The value stored for `key`.
+    function getValue(string calldata key) external view returns (string memory value) {
+        if (!_exists[key]) revert KeyNotFound(key);
+        return _data[key];
+    }
+
+    /// @notice Delete a stored key and its value. Owner-only.
+    /// @dev Emits ValueDeleted event. Reverts with KeyNotFound if key missing.
+    /// @param key The key to remove.
+    function deleteValue(string calldata key) external onlyOwnerCustom {
+        if (!_exists[key]) revert KeyNotFound(key);
+
+        // remove storage
+        delete _data[key];
+        _exists[key] = false;
+
+        emit ValueDeleted(key, msg.sender);
+    }
+
+    /// @notice Check whether a key exists in the registry.
+    /// @param key The key to check.
+    /// @return exists_ True if `key` exists, false otherwise.
+    function exists(string calldata key) external view returns (bool exists_) {
+        return _exists[key];
+    }
+}

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @title SimpleToken
+/// @notice ERC20 token with minting restricted to the owner
+contract SimpleToken is ERC20, Ownable {
+    constructor() ERC20("Simple Token", "SIM") Ownable(msg.sender) {
+        // Initial supply = 1,000,000 tokens
+        _mint(msg.sender, 1_000_000 * 10 ** decimals());
+    }
+
+    /// @notice Mint new tokens (owner only)
+    /// @param to Address to receive the tokens
+    /// @param amount Amount to mint (include decimals)
+    function mint(address to, uint256 amount) external onlyOwner {
+        _mint(to, amount);
+    }
+}

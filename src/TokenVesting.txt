@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @title TokenVesting
+/// @author
+/// @notice Token vesting contract supporting linear vesting with cliffs, revocation, and claiming.
+/// @dev Designed for Foundry + OpenZeppelin v5. Ownable is initialized with Ownable(msg.sender).
+contract TokenVesting is Ownable {
+    /// -----------------------------------------------------------------------
+    /// Errors
+    /// -----------------------------------------------------------------------
+    error NotBeneficiary();
+    error NoTokensVested();
+    error AlreadyRevoked();
+    error CliffNotReached();
+    error TokenNotSet();
+    error TokenAlreadySet();
+    error InsufficientTokenBalance();
+    error InvalidDuration();
+    error InvalidAmount();
+    error Unauthorized();
+    error ScheduleNotFound();
+
+    /// -----------------------------------------------------------------------
+    /// Events
+    /// -----------------------------------------------------------------------
+    /// @notice Emitted when a new vesting schedule is created
+    event VestingScheduleCreated(
+        uint256 indexed scheduleId,
+        address indexed beneficiary,
+        uint256 totalAmount,
+        uint256 startTime,
+        uint256 cliffDuration,
+        uint256 duration
+    );
+
+    /// @notice Emitted when vested tokens are claimed
+    event TokensClaimed(uint256 indexed scheduleId, address indexed beneficiary, uint256 amount);
+
+    /// @notice Emitted when a vesting schedule is revoked
+    event VestingRevoked(uint256 indexed scheduleId, address indexed beneficiary, uint256 vestedAmount, uint256 unvestedAmount);
+
+    /// -----------------------------------------------------------------------
+    /// Structs & Storage
+    /// -----------------------------------------------------------------------
+    struct VestingSchedule {
+        uint256 id; // schedule id
+        address beneficiary;
+        uint256 totalAmount;
+        uint256 startTime;
+        uint256 cliffDuration;
+        uint256 duration;
+        uint256 amountClaimed;
+        bool revoked;
+        uint256 revokedAt; // 0 if not revoked
+    }
+
+    /// @notice Token being vested (set once by owner)
+    IERC20 public token;
+
+    /// @notice Counts schedules; starts at 1 for clarity
+    uint256 public scheduleCount;
+
+    /// @notice Total tokens reserved for schedules (not yet claimed)
+    uint256 public totalScheduled;
+
+    /// @notice Mapping from scheduleId => VestingSchedule
+    mapping(uint256 => VestingSchedule) public vestingSchedules;
+
+    /// @notice Mapping beneficiary => array of their VestingSchedules
+    mapping(address => VestingSchedule[]) public schedulesByBeneficiary;
+
+    /// @notice Mapping scheduleId => index in schedulesByBeneficiary[beneficiary] (to allow updates)
+    mapping(uint256 => uint256) private scheduleIndexInBeneficiaryArray;
+
+    /// -----------------------------------------------------------------------
+    /// Constructor
+    /// -----------------------------------------------------------------------
+    /// @dev No constructor parameters allowed per spec. Initialize Ownable with msg.sender.
+    constructor() Ownable(msg.sender) {
+        scheduleCount = 1;
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Modifiers
+    /// -----------------------------------------------------------------------
+    modifier tokenIsSet() {
+        if (address(token) == address(0)) revert TokenNotSet();
+        _;
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Owner functions
+    /// -----------------------------------------------------------------------
+
+    /// @notice Set the ERC20 token address. Can be called only once by owner.
+    /// @param tokenAddress The ERC20 token contract address.
+    function setToken(address tokenAddress) external onlyOwner {
+        if (tokenAddress == address(0)) revert InvalidAmount();
+        if (address(token) != address(0)) revert TokenAlreadySet();
+        token = IERC20(tokenAddress);
+    }
+
+    /// @notice Create a vesting schedule for a beneficiary. Owner only.
+    /// @dev The contract must hold enough tokens (unallocated) to cover this schedule.
+    /// @param beneficiary Address receiving vested tokens.
+    /// @param amount Total amount to vest.
+    /// @param cliffDuration Seconds for the cliff (from startTime).
+    /// @param duration Total duration in seconds (must be >= cliffDuration and > 0).
+    /// @return scheduleId The id of the created schedule.
+    function createVestingSchedule(
+        address beneficiary,
+        uint256 amount,
+        uint256 cliffDuration,
+        uint256 duration
+    ) external onlyOwner tokenIsSet returns (uint256 scheduleId) {
+        if (beneficiary == address(0)) revert InvalidAmount();
+        if (amount == 0) revert InvalidAmount();
+        if (duration == 0 || cliffDuration > duration) revert InvalidDuration();
+
+        // Ensure contract has enough unallocated tokens to cover this schedule
+        uint256 contractBalance = token.balanceOf(address(this));
+        // totalScheduled is sum of all totalAmount for schedules (including claimed amounts not yet reduced)
+        // We require contractBalance - totalScheduled >= amount
+        if (contractBalance < totalScheduled + amount) revert InsufficientTokenBalance();
+
+        scheduleId = scheduleCount++;
+
+        VestingSchedule memory schedule = VestingSchedule({
+            id: scheduleId,
+            beneficiary: beneficiary,
+            totalAmount: amount,
+            startTime: block.timestamp,
+            cliffDuration: cliffDuration,
+            duration: duration,
+            amountClaimed: 0,
+            revoked: false,
+            revokedAt: 0
+        });
+
+        // Store
+        vestingSchedules[scheduleId] = schedule;
+
+        // Append to beneficiary array and record index
+        uint256 idx = schedulesByBeneficiary[beneficiary].length;
+        schedulesByBeneficiary[beneficiary].push(schedule);
+        scheduleIndexInBeneficiaryArray[scheduleId] = idx;
+
+        // increase reserved amount
+        unchecked {
+            totalScheduled += amount;
+        }
+
+        emit VestingScheduleCreated(scheduleId, beneficiary, amount, schedule.startTime, cliffDuration, duration);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Beneficiary functions
+    /// -----------------------------------------------------------------------
+
+    /// @notice Claim vested tokens for a specific schedule.
+    /// @param scheduleId The vesting schedule id.
+    function claimVestedTokens(uint256 scheduleId) external tokenIsSet {
+        VestingSchedule storage s = vestingSchedules[scheduleId];
+        if (s.id == 0) revert ScheduleNotFound();
+        if (msg.sender != s.beneficiary) revert NotBeneficiary();
+
+        uint256 claimable = computeClaimableAmount(scheduleId);
+        if (claimable == 0) revert NoTokensVested();
+
+        // Update accounting before external transfer
+        s.amountClaimed += claimable;
+
+        // Update the copy in beneficiary array
+        _updateBeneficiaryCopy(scheduleId, s);
+
+        // reduce reserved amount
+        unchecked {
+            // totalScheduled is total reserved for future claims; claimed tokens reduce reservation
+            totalScheduled -= claimable;
+        }
+
+        // Transfer tokens
+        bool ok = token.transfer(s.beneficiary, claimable);
+        require(ok, "ERC20_TRANSFER_FAILED");
+
+        emit TokensClaimed(scheduleId, s.beneficiary, claimable);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Owner-only administrative functions
+    /// -----------------------------------------------------------------------
+
+    /// @notice Revoke a vesting schedule. Owner only.
+    /// @dev When revoked, vested tokens remain claimable by beneficiary; unvested tokens returned to owner.
+    /// @param scheduleId The vesting schedule id.
+    function revokeVesting(uint256 scheduleId) external onlyOwner tokenIsSet {
+        VestingSchedule storage s = vestingSchedules[scheduleId];
+        if (s.id == 0) revert ScheduleNotFound();
+        if (s.revoked) revert AlreadyRevoked();
+
+        // Compute vested amount up to now (or up to revokedAt if used later)
+        uint256 vested = _computeVestedAmountAt(s, block.timestamp);
+        uint256 unvested = 0;
+        if (s.totalAmount > vested) unvested = s.totalAmount - vested;
+
+        // Mark revoked
+        s.revoked = true;
+        s.revokedAt = block.timestamp;
+
+        // Update beneficiary array copy
+        _updateBeneficiaryCopy(scheduleId, s);
+
+        // Reduce reserved tokens by the unvested portion (vested remain claimable -> still reserved until claimed)
+        if (unvested > 0) {
+            // Reduce totalScheduled by unvested (they will be returned to owner)
+            unchecked {
+                // totalScheduled should be >= unvested but guard
+                if (totalScheduled >= unvested) {
+                    totalScheduled -= unvested;
+                } else {
+                    totalScheduled = 0;
+                }
+            }
+
+            // Transfer unvested tokens back to owner
+            bool ok = token.transfer(owner(), unvested);
+            require(ok, "ERC20_TRANSFER_FAILED");
+        }
+
+        emit VestingRevoked(scheduleId, s.beneficiary, vested, unvested);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// View / Utility functions
+    /// -----------------------------------------------------------------------
+
+    /// @notice Get vesting schedule details.
+    /// @param scheduleId The vesting schedule id.
+    /// @return schedule VestingSchedule memory with all fields.
+    function getVestingSchedule(uint256 scheduleId) external view returns (VestingSchedule memory schedule) {
+        schedule = vestingSchedules[scheduleId];
+        if (schedule.id == 0) revert ScheduleNotFound();
+    }
+
+    /// @notice Compute total vested amount for a schedule as of now (or as of revoke time if revoked).
+    /// @param scheduleId The vesting schedule id.
+    /// @return vestedAmount Amount vested (total) for the schedule.
+    function computeVestedAmount(uint256 scheduleId) public view returns (uint256 vestedAmount) {
+        VestingSchedule storage s = vestingSchedules[scheduleId];
+        if (s.id == 0) revert ScheduleNotFound();
+
+        uint256 time = block.timestamp;
+        if (s.revoked) {
+            // use revokedAt time for computing vested amount if revoked
+            time = s.revokedAt;
+            if (time == 0) time = block.timestamp;
+        }
+        vestedAmount = _computeVestedAmountAt(s, time);
+    }
+
+    /// @notice Compute claimable amount (vested - claimed) for a schedule as of now.
+    /// @param scheduleId The vesting schedule id.
+    /// @return claimable Amount beneficiary can claim now.
+    function computeClaimableAmount(uint256 scheduleId) public view returns (uint256 claimable) {
+        VestingSchedule storage s = vestingSchedules[scheduleId];
+        if (s.id == 0) revert ScheduleNotFound();
+
+        uint256 vested = computeVestedAmount(scheduleId);
+        if (vested <= s.amountClaimed) return 0;
+        unchecked {
+            claimable = vested - s.amountClaimed;
+        }
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Internal helpers
+    /// -----------------------------------------------------------------------
+
+    /// @dev Update the stored copy inside schedulesByBeneficiary array
+    function _updateBeneficiaryCopy(uint256 scheduleId, VestingSchedule storage s) internal {
+        uint256 idx = scheduleIndexInBeneficiaryArray[scheduleId];
+        VestingSchedule storage arrItem = schedulesByBeneficiary[s.beneficiary][idx];
+
+        // Sanity check: ID should match
+        if (arrItem.id != scheduleId) {
+            // Fallback: linear search (rare) to find correct entry
+            uint256 len = schedulesByBeneficiary[s.beneficiary].length;
+            for (uint256 i = 0; i < len; ) {
+                if (schedulesByBeneficiary[s.beneficiary][i].id == scheduleId) {
+                    idx = i;
+                    break;
+                }
+                unchecked { ++i; }
+            }
+        }
+
+        // Overwrite array entry with up-to-date fields
+        schedulesByBeneficiary[s.beneficiary][idx].amountClaimed = s.amountClaimed;
+        schedulesByBeneficiary[s.beneficiary][idx].revoked = s.revoked;
+        schedulesByBeneficiary[s.beneficiary][idx].revokedAt = s.revokedAt;
+    }
+
+    /// @dev Core vested computation at given timestamp (independent of revoked flag).
+    function _computeVestedAmountAt(VestingSchedule storage s, uint256 timestamp) internal view returns (uint256) {
+        if (timestamp < s.startTime + s.cliffDuration) {
+            return 0;
+        }
+
+        // If after duration end, all vested
+        uint256 endTime = s.startTime + s.duration;
+        if (timestamp >= endTime) {
+            return s.totalAmount;
+        }
+
+        // Linear vesting: vested = totalAmount * (timestamp - startTime) / duration
+        uint256 timeFromStart = timestamp - s.startTime;
+        // Multiply before divide to preserve precision
+        return (s.totalAmount * timeFromStart) / s.duration;
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Fallbacks / Safety
+    /// -----------------------------------------------------------------------
+
+    /// @notice Rescue accidentally sent tokens (non-vesting token) by owner.
+    /// @dev Owner should only rescue tokens other than the vested token. For safety checks, verify token param.
+    /// @param erc20Token token to rescue
+    /// @param to recipient
+    /// @param amount amount to rescue
+    function rescueERC20(IERC20 erc20Token, address to, uint256 amount) external onlyOwner {
+        if (address(erc20Token) == address(token)) revert Unauthorized(); // don't allow rescuing vesting token
+        bool ok = erc20Token.transfer(to, amount);
+        require(ok, "ERC20_TRANSFER_FAILED");
+    }
+}

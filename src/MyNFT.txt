@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/access/Ownable.sol";
+
+contract MyNFT is ERC721URIStorage, Ownable {
+    uint256 private _tokenIds;
+    string private _baseTokenURI;
+
+    // ✅ Constructor tanpa parameter (default value)
+    constructor()
+        ERC721("MyNFT", "MNFT")
+        Ownable(msg.sender)
+    {
+        _baseTokenURI = ""; // Default kosong, bisa diset nanti
+    }
+
+    function mint(address recipient, string memory tokenURI)
+        external
+        onlyOwner
+        returns (uint256)
+    {
+        _tokenIds++;
+        uint256 newItemId = _tokenIds;
+        _mint(recipient, newItemId);
+
+        if (bytes(tokenURI).length > 0) {
+            _setTokenURI(newItemId, tokenURI);
+        }
+
+        return newItemId;
+    }
+
+    function setBaseURI(string memory baseURI) external onlyOwner {
+        _baseTokenURI = baseURI;
+    }
+
+    function _baseURI() internal view override returns (string memory) {
+        return _baseTokenURI;
+    }
+}

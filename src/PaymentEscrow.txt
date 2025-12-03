@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/// @title PaymentEscrow
+/// @author ...
+/// @notice A secure ETH escrow system with fee deduction.
+/// @dev Uses 1% fee, feeRecipient = deployer (msg.sender).
+contract PaymentEscrow is Ownable {
+    /* --------------------------------------------------------------------
+     * ERRORS
+     * ------------------------------------------------------------------*/
+    error Unauthorized();
+    error InvalidStatus();
+    error InsufficientAmount(uint256 sent, uint256 required);
+
+    /* --------------------------------------------------------------------
+     * EVENTS
+     * ------------------------------------------------------------------*/
+    event EscrowCreated(
+        uint256 indexed escrowId,
+        address indexed buyer,
+        address indexed seller,
+        uint256 amount
+    );
+
+    event FundsReleased(
+        uint256 indexed escrowId,
+        address indexed seller,
+        uint256 payout,
+        uint256 fee
+    );
+
+    event Refunded(
+        uint256 indexed escrowId,
+        address indexed buyer,
+        uint256 amount
+    );
+
+    /* --------------------------------------------------------------------
+     * DATA STRUCTURES
+     * ------------------------------------------------------------------*/
+    enum Status {
+        Created,
+        Funded,
+        Released,
+        Refunded
+    }
+
+    struct Escrow {
+        address buyer;
+        address seller;
+        uint256 amount;
+        Status status;
+        uint256 createdAt;
+    }
+
+    /* --------------------------------------------------------------------
+     * STORAGE
+     * ------------------------------------------------------------------*/
+    uint256 public constant feePercent = 1; // 1%
+    address public feeRecipient;
+
+    uint256 private _escrowCount;
+    mapping(uint256 => Escrow) private _escrows;
+
+    /* --------------------------------------------------------------------
+     * CONSTRUCTOR
+     * ------------------------------------------------------------------*/
+    constructor() Ownable(msg.sender) {
+        feeRecipient = msg.sender;
+    }
+
+    /* --------------------------------------------------------------------
+     * ESCROW FUNCTIONS
+     * ------------------------------------------------------------------*/
+
+    /// @notice Create an escrow and deposit ETH.
+    /// @param seller Address of seller.
+    function createEscrow(address seller)
+        external
+        payable
+        returns (uint256 escrowId)
+    {
+        if (msg.value == 0) revert InsufficientAmount(msg.value, 1);
+
+        escrowId = ++_escrowCount;
+
+        _escrows[escrowId] = Escrow({
+            buyer: msg.sender,
+            seller: seller,
+            amount: msg.value,
+            status: Status.Funded,
+            createdAt: block.timestamp
+        });
+
+        emit EscrowCreated(escrowId, msg.sender, seller, msg.value);
+    }
+
+    /// @notice Buyer releases funds to seller (1% fee taken).
+    /// @param escrowId Escrow identifier.
+    function releaseFunds(uint256 escrowId) external {
+        Escrow storage e = _escrows[escrowId];
+
+        if (e.buyer != msg.sender) revert Unauthorized();
+        if (e.status != Status.Funded) revert InvalidStatus();
+
+        uint256 fee = (e.amount * feePercent) / 100;
+        uint256 payout = e.amount - fee;
+
+        e.status = Status.Released;
+
+        (bool s1, ) = e.seller.call{value: payout}("");
+        require(s1, "Seller transfer failed");
+
+        (bool s2, ) = feeRecipient.call{value: fee}("");
+        require(s2, "Fee transfer failed");
+
+        emit FundsReleased(escrowId, e.seller, payout, fee);
+    }
+
+    /// @notice Seller approves refund to buyer.
+    /// @param escrowId Escrow identifier.
+    function refund(uint256 escrowId) external {
+        Escrow storage e = _escrows[escrowId];
+
+        if (e.seller != msg.sender) revert Unauthorized();
+        if (e.status != Status.Funded) revert InvalidStatus();
+
+        uint256 amount = e.amount;
+        e.status = Status.Refunded;
+
+        (bool s, ) = e.buyer.call{value: amount}("");
+        require(s, "Refund transfer failed");
+
+        emit Refunded(escrowId, e.buyer, amount);
+    }
+
+    /* --------------------------------------------------------------------
+     * VIEW FUNCTIONS
+     * ------------------------------------------------------------------*/
+
+    function getEscrow(uint256 escrowId)
+        external
+        view
+        returns (
+            address buyer,
+            address seller,
+            uint256 amount,
+            Status status,
+            uint256 createdAt
+        )
+    {
+        Escrow storage e = _escrows[escrowId];
+        return (e.buyer, e.seller, e.amount, e.status, e.createdAt);
+    }
+}

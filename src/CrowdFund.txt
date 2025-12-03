@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+
+/// @title CrowdFund
+/// @notice A crowdfunding platform allowing users to create campaigns, contribute ETH, claim funds if goals are met, and refund if goals fail.
+/// @dev Uses ReentrancyGuard for secure ETH transfers and Ownable for platform fee recipient.
+contract CrowdFund is Ownable, ReentrancyGuard {
+    /* --------------------------------------------------------------------
+     * Errors
+     * ------------------------------------------------------------------*/
+    error CampaignEnded(uint256 campaignId);
+    error GoalNotMet(uint256 campaignId, uint256 goal, uint256 raised);
+    error AlreadyClaimed(uint256 campaignId);
+    error DeadlineNotReached(uint256 campaignId, uint256 deadline);
+    error ZeroAmount();
+    error UnauthorizedCaller(address caller);
+    error GoalAlreadyMet(uint256 campaignId, uint256 goal, uint256 raised);
+    error NoContribution(address caller);
+
+    /* --------------------------------------------------------------------
+     * Events
+     * ------------------------------------------------------------------*/
+    event CampaignCreated(
+        uint256 indexed campaignId,
+        address indexed creator,
+        string title,
+        uint256 goal,
+        uint256 deadline
+    );
+
+    event Contributed(
+        uint256 indexed campaignId,
+        address indexed contributor,
+        uint256 amount
+    );
+
+    event FundsClaimed(
+        uint256 indexed campaignId,
+        address indexed creator,
+        uint256 amount,
+        uint256 fee
+    );
+
+    event Refunded(
+        uint256 indexed campaignId,
+        address indexed contributor,
+        uint256 amount
+    );
+
+    /* --------------------------------------------------------------------
+     * Data Structures
+     * ------------------------------------------------------------------*/
+    struct Campaign {
+        address payable creator;
+        string title;
+        uint256 goal;
+        uint256 deadline;
+        uint256 raisedAmount;
+        bool claimed;
+    }
+
+    struct CampaignInfo {
+        address creator;
+        string title;
+        uint256 goal;
+        uint256 deadline;
+        uint256 raisedAmount;
+        bool claimed;
+        address[] contributors;
+    }
+
+    /* --------------------------------------------------------------------
+     * Storage
+     * ------------------------------------------------------------------*/
+    uint256 public constant PLATFORM_FEE_PERCENT = 2; // 2%
+    uint256 private _campaignCount;
+    mapping(uint256 => Campaign) private _campaigns;
+    mapping(uint256 => mapping(address => uint256)) private _contributions;
+    mapping(uint256 => address[]) private _contributorsList;
+
+    /* --------------------------------------------------------------------
+     * Constructor
+     * ------------------------------------------------------------------*/
+    constructor() Ownable(msg.sender) {}
+
+    /* --------------------------------------------------------------------
+     * Public / External Functions
+     * ------------------------------------------------------------------*/
+
+    /// @notice Create a new crowdfunding campaign.
+    /// @param title Campaign title.
+    /// @param goal Funding goal in wei.
+    /// @param durationInDays Duration of campaign in days (must be > 0).
+    /// @return campaignId The newly created campaign ID.
+    function createCampaign(
+        string calldata title,
+        uint256 goal,
+        uint256 durationInDays
+    ) external returns (uint256 campaignId) {
+        if (goal == 0) revert ZeroAmount();
+        if (durationInDays == 0) revert ZeroAmount();
+
+        campaignId = ++_campaignCount;
+        uint256 deadline = block.timestamp + (durationInDays * 1 days);
+
+        _campaigns[campaignId] = Campaign({
+            creator: payable(msg.sender),
+            title: title,
+            goal: goal,
+            deadline: deadline,
+            raisedAmount: 0,
+            claimed: false
+        });
+
+        emit CampaignCreated(campaignId, msg.sender, title, goal, deadline);
+    }
+
+    /// @notice Contribute ETH to a campaign.
+    /// @param campaignId The campaign to contribute to.
+    function contribute(uint256 campaignId) external payable nonReentrant {
+        Campaign storage c = _campaigns[campaignId];
+        if (c.goal == 0) revert CampaignEnded(campaignId);
+        if (block.timestamp > c.deadline) revert CampaignEnded(campaignId);
+        if (msg.value == 0) revert ZeroAmount();
+
+        if (_contributions[campaignId][msg.sender] == 0) {
+            _contributorsList[campaignId].push(msg.sender);
+        }
+
+        _contributions[campaignId][msg.sender] += msg.value;
+        c.raisedAmount += msg.value;
+
+        emit Contributed(campaignId, msg.sender, msg.value);
+    }
+
+    /// @notice Creator claims funds if goal is met and deadline passed.
+    /// @param campaignId The campaign to claim for.
+    function claimFunds(uint256 campaignId) external nonReentrant {
+        Campaign storage c = _campaigns[campaignId];
+
+        if (c.goal == 0) revert CampaignEnded(campaignId);
+        if (block.timestamp <= c.deadline) revert DeadlineNotReached(campaignId, c.deadline);
+        if (c.raisedAmount < c.goal) revert GoalNotMet(campaignId, c.goal, c.raisedAmount);
+        if (c.claimed) revert AlreadyClaimed(campaignId);
+        if (c.creator != msg.sender) revert UnauthorizedCaller(msg.sender);
+
+        c.claimed = true;
+
+        uint256 fee = (c.raisedAmount * PLATFORM_FEE_PERCENT) / 100;
+        uint256 payout = c.raisedAmount - fee;
+
+        (bool sentCreator, ) = c.creator.call{value: payout}("");
+        require(sentCreator, "Creator transfer failed");
+
+        (bool sentFee, ) = payable(owner()).call{value: fee}("");
+        require(sentFee, "Fee transfer failed");
+
+        emit FundsClaimed(campaignId, c.creator, payout, fee);
+    }
+
+    /// @notice Contributors can claim refunds if goal not met and deadline passed.
+    /// @param campaignId The campaign to refund from.
+    function refund(uint256 campaignId) external nonReentrant {
+        Campaign storage c = _campaigns[campaignId];
+        if (c.goal == 0) revert CampaignEnded(campaignId);
+        if (block.timestamp <= c.deadline) revert DeadlineNotReached(campaignId, c.deadline);
+        if (c.raisedAmount >= c.goal) revert GoalAlreadyMet(campaignId, c.goal, c.raisedAmount);
+
+        uint256 contributed = _contributions[campaignId][msg.sender];
+        if (contributed == 0) revert NoContribution(msg.sender);
+
+        _contributions[campaignId][msg.sender] = 0;
+
+        (bool sent, ) = payable(msg.sender).call{value: contributed}("");
+        require(sent, "Refund transfer failed");
+
+        emit Refunded(campaignId, msg.sender, contributed);
+    }
+
+    /* --------------------------------------------------------------------
+     * View Functions
+     * ------------------------------------------------------------------*/
+
+    /// @notice Get full campaign information.
+    /// @param campaignId The ID of the campaign.
+    function getCampaign(uint256 campaignId)
+        external
+        view
+        returns (CampaignInfo memory info)
+    {
+        Campaign storage c = _campaigns[campaignId];
+
+        info.creator = c.creator;
+        info.title = c.title;
+        info.goal = c.goal;
+        info.deadline = c.deadline;
+        info.raisedAmount = c.raisedAmount;
+        info.claimed = c.claimed;
+        info.contributors = _contributorsList[campaignId];
+    }
+
+    /// @notice Get how much an address contributed to a campaign.
+    /// @param campaignId The campaign ID.
+    /// @param contributor The contributor address.
+    /// @return amount The contributed amount in wei.
+    function getContribution(uint256 campaignId, address contributor)
+        external
+        view
+        returns (uint256 amount)
+    {
+        return _contributions[campaignId][contributor];
+    }
+}

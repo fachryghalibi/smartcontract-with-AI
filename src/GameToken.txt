@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {ERC20Burnable} from "@openzeppelin/contracts/token/ERC20/extensions/ERC20Burnable.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+
+/**
+ * @title GameToken
+ * @author ChatGPT
+ * @notice ERC20 token for in-game economy with minting and burning features.
+ * @dev Uses OpenZeppelin v5.0.0. Ownable initialized with Ownable(msg.sender).
+ */
+contract GameToken is ERC20, ERC20Burnable, Ownable {
+    /// -----------------------------------------------------------------------
+    /// Errors
+    /// -----------------------------------------------------------------------
+
+    /// @notice Thrown when a zero address is provided where not allowed.
+    error ZeroAddressNotAllowed();
+
+    /// -----------------------------------------------------------------------
+    /// Events
+    /// -----------------------------------------------------------------------
+
+    /**
+     * @notice Emitted when new tokens are minted.
+     * @param to Address receiving the minted tokens.
+     * @param amount Amount of tokens minted.
+     */
+    event TokensMinted(address indexed to, uint256 amount);
+
+    /// -----------------------------------------------------------------------
+    /// Constructor
+    /// -----------------------------------------------------------------------
+
+    /**
+     * @notice Initializes the ERC20 token with name, symbol, and initial supply.
+     * @dev Mints 1,000,000 GAME tokens (18 decimals) to msg.sender.
+     */
+    constructor()
+        ERC20("Game Token", "GAME")
+        Ownable(msg.sender)
+    {
+        uint256 initialSupply = 1_000_000 * 10 ** decimals();
+        _mint(msg.sender, initialSupply);
+    }
+
+    /// -----------------------------------------------------------------------
+    /// Owner-Only Minting
+    /// -----------------------------------------------------------------------
+
+    /**
+     * @notice Mint new tokens to a specified address.
+     * @dev Only callable by the contract owner.
+     * @param to The address receiving the newly minted tokens.
+     * @param amount The amount of tokens to mint.
+     */
+    function mint(address to, uint256 amount) external onlyOwner {
+        if (to == address(0)) revert ZeroAddressNotAllowed();
+
+        _mint(to, amount);
+        emit TokensMinted(to, amount);
+    }
+}

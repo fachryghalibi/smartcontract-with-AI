@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+/// @title SimpleDAO
+/// @author -
+/**
+ * @notice A simple DAO contract with membership, proposal creation, voting, and treasury management.
+ * @dev  - Designed for Foundry + OpenZeppelin v5
+ *       - Ownable initialized with Ownable(msg.sender)
+ *       - Uses ReentrancyGuard for treasury withdrawals
+ *       - Constructor has ZERO parameters and all configuration values are hardcoded
+ *
+ * Security & gas notes:
+ *  - Uses custom errors for gas efficiency.
+ *  - getProposal returns a single struct to avoid long tuple returns.
+ *  - withdrawTreasury can only be invoked by the DAO itself (via proposal execution).
+ */
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+
+contract SimpleDAO is Ownable, ReentrancyGuard {
+    /* ---------------------------------------------------------------------
+       CUSTOM ERRORS
+       --------------------------------------------------------------------- */
+    error NotMember();
+    error InsufficientFee(uint256 required);
+    error AlreadyVoted();
+    error VotingEnded();
+    error QuorumNotReached(uint256 yesVotes, uint256 requiredYes);
+    error AlreadyExecuted();
+    error ProposalNotFound(uint256 id);
+    error UnauthorizedExecutor();
+    error InsufficientTreasury(uint256 available, uint256 required);
+
+    /* ---------------------------------------------------------------------
+       EVENTS
+       --------------------------------------------------------------------- */
+    event MemberJoined(address indexed member);
+    event ProposalCreated(uint256 indexed proposalId, address indexed proposer);
+    event VoteCast(uint256 indexed proposalId, address indexed voter, bool support);
+    event ProposalExecuted(uint256 indexed proposalId, address indexed executor, bool success);
+    event TreasuryWithdrawn(address indexed to, uint256 amount);
+
+    /* ---------------------------------------------------------------------
+       DATA STRUCTURES
+       --------------------------------------------------------------------- */
+    struct Proposal {
+        address proposer;
+        string description;
+        uint256 yesVotes;
+        uint256 noVotes;
+        uint256 deadline; // timestamp
+        bool executed;
+        address targetAddress;
+        bytes callData;
+    }
+
+    /* ---------------------------------------------------------------------
+       STATE
+       --------------------------------------------------------------------- */
+    uint256 public immutable membershipFee;    // 0.1 ETH
+    uint256 public immutable votingPeriod;     // 7 days
+    uint256 public immutable quorumPercent;    // 50 (percent)
+
+    uint256 public memberCount;
+    uint256 public proposalCount;
+    uint256 public treasuryBalance;
+
+    mapping(address => bool) private _isMember;
+    mapping(uint256 => Proposal) private _proposals;
+    mapping(uint256 => mapping(address => bool)) private _hasVoted;
+
+    /* ---------------------------------------------------------------------
+       MODIFIERS
+       --------------------------------------------------------------------- */
+
+    /// @notice Ensures caller is a DAO member
+    modifier onlyMember() {
+        if (!_isMember[msg.sender]) revert NotMember();
+        _;
+    }
+
+    /// @notice Ensures function can only be called by the DAO contract itself (used for treasury actions executed via proposals)
+    modifier onlyDAOExecutor() {
+        if (msg.sender != address(this)) revert UnauthorizedExecutor();
+        _;
+    }
+
+    /* ---------------------------------------------------------------------
+       CONSTRUCTOR (NO PARAMETERS)
+       --------------------------------------------------------------------- */
+
+    /// @notice Initialize DAO with hardcoded parameters (no constructor params)
+    constructor() Ownable(msg.sender) {
+        membershipFee = 0.1 ether;
+        votingPeriod = 7 days;
+        quorumPercent = 50; // 50%
+        memberCount = 0;
+        proposalCount = 0;
+        treasuryBalance = 0;
+    }
+
+    /* ---------------------------------------------------------------------
+       RECEIVE / FALLBACK
+       --------------------------------------------------------------------- */
+
+    /// @notice Accept ETH directly into the DAO treasury
+    receive() external payable {
+        // allow external deposits to treasury
+        treasuryBalance += msg.value;
+    }
+
+    fallback() external payable {
+        treasuryBalance += msg.value;
+    }
+
+    /* ---------------------------------------------------------------------
+       MEMBERSHIP
+       --------------------------------------------------------------------- */
+
+    /// @notice Join the DAO by paying the membership fee (0.1 ETH)
+    function joinDAO() external payable {
+        if (msg.value < membershipFee) revert InsufficientFee(membershipFee);
+        if (_isMember[msg.sender] == false) {
+            _isMember[msg.sender] = true;
+            unchecked { memberCount += 1; } // small gas saving; memberCount won't overflow realistically
+            treasuryBalance += msg.value;
+            emit MemberJoined(msg.sender);
+        } else {
+            // If already a member and sends extra ETH, treat it as donation to treasury
+            treasuryBalance += msg.value;
+        }
+    }
+
+    /// @notice Check membership
+    /// @param account address to check
+    /// @return bool true if member
+    function isMember(address account) external view returns (bool) {
+        return _isMember[account];
+    }
+
+    /* ---------------------------------------------------------------------
+       PROPOSAL CREATION
+       --------------------------------------------------------------------- */
+
+    /// @notice Create a proposal. Only members can create.
+    /// @param description human-readable description
+    /// @param targetAddress the contract or address to call when executing the proposal
+    /// @param callData calldata to send to targetAddress when executing
+    /// @return proposalId id of the created proposal
+    function createProposal(
+        string memory description,
+        address targetAddress,
+        bytes memory callData
+    ) external onlyMember returns (uint256 proposalId) {
+        // minimal locals to avoid stack too deep
+        proposalId = ++proposalCount;
+
+        Proposal storage p = _proposals[proposalId];
+        p.proposer = msg.sender;
+        p.description = description;
+        p.yesVotes = 0;
+        p.noVotes = 0;
+        p.deadline = block.timestamp + votingPeriod;
+        p.executed = false;
+        p.targetAddress = targetAddress;
+        p.callData = callData;
+
+        emit ProposalCreated(proposalId, msg.sender);
+    }
+
+    /* ---------------------------------------------------------------------
+       VOTING
+       --------------------------------------------------------------------- */
+
+    /// @notice Cast a vote on a proposal (support = true for yes, false for no)
+    /// @param proposalId id of proposal to vote on
+    /// @param support true to vote yes, false to vote no
+    function vote(uint256 proposalId, bool support) external onlyMember {
+        Proposal storage p = _proposals[proposalId];
+        if (p.proposer == address(0)) revert ProposalNotFound(proposalId);
+        if (block.timestamp > p.deadline) revert VotingEnded();
+        if (_hasVoted[proposalId][msg.sender]) revert AlreadyVoted();
+
+        _hasVoted[proposalId][msg.sender] = true;
+
+        if (support) {
+            unchecked { p.yesVotes += 1; }
+        } else {
+            unchecked { p.noVotes += 1; }
+        }
+
+        emit VoteCast(proposalId, msg.sender, support);
+    }
+
+    /* ---------------------------------------------------------------------
+       EXECUTION
+       --------------------------------------------------------------------- */
+
+    /// @notice Execute a proposal if voting ended and quorum reached.
+    /// @param proposalId id of proposal to execute
+    function executeProposal(uint256 proposalId) external nonReentrant {
+        Proposal storage p = _proposals[proposalId];
+        if (p.proposer == address(0)) revert ProposalNotFound(proposalId);
+        if (p.executed) revert AlreadyExecuted();
+        if (block.timestamp <= p.deadline) revert VotingEnded();
+
+        // require there is at least one member (should be true) to avoid division problems
+        if (memberCount == 0) revert QuorumNotReached(p.yesVotes, 0);
+
+        // quorum calculation: require yesVotes >= (quorumPercent% of memberCount)
+        // requiredYes = ceil(memberCount * quorumPercent / 100)
+        uint256 requiredYes = (memberCount * quorumPercent + 99) / 100; // safe ceil for integer math
+        if (p.yesVotes < requiredYes) revert QuorumNotReached(p.yesVotes, requiredYes);
+
+        // simple majority check: yesVotes must be strictly greater than noVotes
+        if (p.yesVotes <= p.noVotes) revert QuorumNotReached(p.yesVotes, requiredYes);
+
+        p.executed = true;
+
+        // Execute the proposal by calling targetAddress.call(callData).
+        // If targetAddress is this contract, it can trigger internal actions such as withdrawTreasury(...)
+        (bool success, ) = p.targetAddress.call{value: 0}(p.callData);
+        // Note: A proposal that intends to transfer ETH from treasury should call this.withdrawTreasury(...) via callData.
+        // Example callData = abi.encodeWithSelector(this.withdrawTreasury.selector, to, amount);
+
+        emit ProposalExecuted(proposalId, msg.sender, success);
+    }
+
+    /* ---------------------------------------------------------------------
+       TREASURY MANAGEMENT
+       --------------------------------------------------------------------- */
+
+    /// @notice Return DAO treasury balance tracked in the contract.
+    /// @return uint256 balance in wei
+    function getTreasuryBalance() external view returns (uint256) {
+        return treasuryBalance;
+    }
+
+    /// @notice Withdraw funds from the DAO treasury.
+    /// @dev Can only be invoked by the DAO itself (i.e., via an executed proposal that calls this contract).
+    ///      Uses nonReentrant for safety.
+    /// @param to recipient address
+    /// @param amount amount in wei
+    function withdrawTreasury(address payable to, uint256 amount)
+        external
+        onlyDAOExecutor
+        nonReentrant
+    {
+        if (amount > treasuryBalance) revert InsufficientTreasury(treasuryBalance, amount);
+        treasuryBalance -= amount;
+
+        // perform a safe call to transfer ETH
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok, "transfer-failed");
+
+        emit TreasuryWithdrawn(to, amount);
+    }
+
+    /* ---------------------------------------------------------------------
+       VIEW HELPERS
+       --------------------------------------------------------------------- */
+
+    /// @notice Get proposal details as a single struct to avoid long tuple returns.
+    /// @param proposalId id to query
+    /// @return Proposal memory the proposal struct
+    function getProposal(uint256 proposalId) external view returns (Proposal memory) {
+        Proposal memory p = _proposals[proposalId];
+        if (p.proposer == address(0)) revert ProposalNotFound(proposalId);
+        return p;
+    }
+
+    /// @notice Check if a specific address already voted on a proposal
+    /// @param proposalId id of proposal
+    /// @param account voter address
+    /// @return bool true if voted
+    function hasVoted(uint256 proposalId, address account) external view returns (bool) {
+        return _hasVoted[proposalId][account];
+    }
+
+    /* ---------------------------------------------------------------------
+       ADMIN (OPTIONAL)
+       --------------------------------------------------------------------- */
+
+    /// @notice Owner can rescue accidental ETH sent to the contract beyond treasuryBalance.
+    /// @dev Owner-only safety function; avoid using for normal treasury operations.
+    /// @param to recipient
+    /// @param amount amount in wei
+    function rescueETH(address payable to, uint256 amount) external onlyOwner nonReentrant {
+        // Only allow rescue up to contract balance minus tracked treasuryBalance
+        uint256 extra = address(this).balance;
+        // if contract balance < treasuryBalance, then nothing extra
+        if (extra <= treasuryBalance) revert InsufficientTreasury(extra, amount);
+        uint256 available = extra - treasuryBalance;
+        if (amount > available) revert InsufficientTreasury(available, amount);
+
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok, "rescue-failed");
+    }
+}
